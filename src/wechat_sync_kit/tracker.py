@@ -138,6 +138,262 @@ def ensure_schema(state: sqlite3.Connection) -> None:
     for col, ddl in migrations.items():
         if col not in columns:
             state.execute(ddl)
+    state.execute(
+        """CREATE TABLE IF NOT EXISTS group_digests(
+            group_id TEXT PRIMARY KEY,
+            discussion_summary TEXT DEFAULT '',
+            key_points_json TEXT DEFAULT '[]',
+            relevance_note TEXT DEFAULT '',
+            my_next_step TEXT DEFAULT '',
+            source TEXT DEFAULT 'agent',
+            updated_at INTEGER DEFAULT 0
+        )"""
+    )
+    state.execute(
+        """CREATE TABLE IF NOT EXISTS tracked_events(
+            event_id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            project TEXT DEFAULT '',
+            title TEXT NOT NULL,
+            category TEXT DEFAULT '进展追踪',
+            status TEXT DEFAULT 'tracking',
+            priority TEXT DEFAULT 'medium',
+            relevance TEXT DEFAULT '中相关',
+            owner TEXT DEFAULT '',
+            due_text TEXT DEFAULT '',
+            summary TEXT DEFAULT '',
+            next_action TEXT DEFAULT '',
+            timeline_json TEXT DEFAULT '[]',
+            source TEXT DEFAULT 'agent',
+            created_at INTEGER DEFAULT 0,
+            updated_at INTEGER DEFAULT 0
+        )"""
+    )
+
+
+def _parse_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def _auto_digest_for_group(
+    group_name: str,
+    window_days: int,
+    msg_count: int,
+    active_senders: int,
+    self_count: int,
+    mention_count: int,
+    topics: list[str],
+    recent_rows: list[tuple[Any, ...]],
+    project_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if msg_count == 0:
+        return {
+            "discussion_summary": f"最近 {window_days} 天暂无新消息。",
+            "key_points": [],
+            "relevance_note": "窗口期内没有新的讨论或需要关注的变化。",
+            "my_next_step": "暂无动作。",
+            "source": "auto",
+            "updated_at": 0,
+        }
+    # Group substantive messages by day to form readable bullet points
+    key_points: list[str] = []
+    seen_prefixes: set[str] = set()
+    for r in recent_rows:
+        txt = str(r[4] or "").strip()
+        if len(txt) < 12:
+            continue
+        prefix = txt[:18]
+        if prefix in seen_prefixes:
+            continue
+        seen_prefixes.add(prefix)
+        ts = datetime.fromtimestamp(r[0], TZ).strftime("%m-%d")
+        who = r[1] or "群友"
+        key_points.append(f"{ts} {who}：{txt[:72]}{'…' if len(txt) > 72 else ''}")
+        if len(key_points) >= 3:
+            break
+    parts = [f"近 {window_days} 天共 {msg_count} 条消息（{active_senders} 人参与）"]
+    if topics:
+        parts.append("主要围绕「" + " / ".join(topics[:3]) + "」展开")
+    if project_items:
+        parts.append(f"产生 {len(project_items)} 条待复核关键事项")
+    rel_bits = []
+    if self_count:
+        rel_bits.append(f"你主动参与发言 {self_count} 次")
+    if mention_count:
+        rel_bits.append(f"被 @/全体提醒 {mention_count} 次")
+    if not rel_bits:
+        rel_bits.append("你近期未直接发言，以旁观或信息同步为主")
+    return {
+        "discussion_summary": "，".join(parts) + "。",
+        "key_points": key_points,
+        "relevance_note": "，".join(rel_bits) + "。",
+        "my_next_step": "查看待复核事项并确认是否需要跟进。" if (project_items or mention_count) else "保持关注即可。",
+        "source": "auto",
+        "updated_at": 0,
+    }
+
+
+def upsert_group_digest(
+    root: Path,
+    group_id: str,
+    *,
+    discussion_summary: str,
+    key_points: list[str] | None = None,
+    relevance_note: str = "",
+    my_next_step: str = "",
+    source: str = "agent",
+) -> dict[str, Any]:
+    ensure_private_dir(root)
+    now = int(time.time())
+    with contextlib.closing(sqlite3.connect(root / "project.db")) as state:
+        ensure_schema(state)
+        with state:
+            state.execute(
+                """
+                INSERT INTO group_digests (group_id, discussion_summary, key_points_json, relevance_note, my_next_step, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    discussion_summary = excluded.discussion_summary,
+                    key_points_json = excluded.key_points_json,
+                    relevance_note = excluded.relevance_note,
+                    my_next_step = excluded.my_next_step,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    group_id,
+                    discussion_summary.strip(),
+                    json.dumps(key_points or [], ensure_ascii=False),
+                    relevance_note.strip(),
+                    my_next_step.strip(),
+                    source,
+                    now,
+                ),
+            )
+    return {"ok": True, "group_id": group_id, "updated_at": now}
+
+
+def upsert_tracked_event(
+    root: Path,
+    *,
+    event_id: str,
+    group_id: str,
+    project: str = "",
+    title: str,
+    category: str = "进展追踪",
+    status: str = "tracking",
+    priority: str = "medium",
+    relevance: str = "中相关",
+    owner: str = "",
+    due_text: str = "",
+    summary: str = "",
+    next_action: str = "",
+    timeline: list[dict[str, str]] | None = None,
+    source: str = "agent",
+) -> dict[str, Any]:
+    if status not in ("action_needed", "tracking", "waiting", "resolved", "ignored"):
+        raise ValueError("status 必须是 action_needed / tracking / waiting / resolved / ignored")
+    if priority not in ("urgent", "high", "medium", "low"):
+        priority = "medium"
+    ensure_private_dir(root)
+    now = int(time.time())
+    with contextlib.closing(sqlite3.connect(root / "project.db")) as state:
+        ensure_schema(state)
+        with state:
+            state.execute(
+                """
+                INSERT INTO tracked_events (
+                    event_id, group_id, project, title, category, status, priority, relevance,
+                    owner, due_text, summary, next_action, timeline_json, source, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    group_id = excluded.group_id,
+                    project = COALESCE(NULLIF(excluded.project, ''), tracked_events.project),
+                    title = excluded.title,
+                    category = excluded.category,
+                    status = excluded.status,
+                    priority = excluded.priority,
+                    relevance = excluded.relevance,
+                    owner = excluded.owner,
+                    due_text = excluded.due_text,
+                    summary = excluded.summary,
+                    next_action = excluded.next_action,
+                    timeline_json = excluded.timeline_json,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    event_id,
+                    group_id,
+                    project.strip(),
+                    title.strip(),
+                    category.strip() or "进展追踪",
+                    status,
+                    priority,
+                    relevance.strip() or "中相关",
+                    owner.strip(),
+                    due_text.strip(),
+                    summary.strip(),
+                    next_action.strip(),
+                    json.dumps(timeline or [], ensure_ascii=False),
+                    source,
+                    now,
+                    now,
+                ),
+            )
+    return {"ok": True, "event_id": event_id, "updated_at": now}
+
+
+def update_tracked_event_status(
+    root: Path,
+    event_id: str,
+    *,
+    status: str | None = None,
+    next_action: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    if status and status not in ("action_needed", "tracking", "waiting", "resolved", "ignored"):
+        raise ValueError("status 必须是 action_needed / tracking / waiting / resolved / ignored")
+    now = int(time.time())
+    with contextlib.closing(sqlite3.connect(root / "project.db")) as state:
+        ensure_schema(state)
+        row = state.execute(
+            "SELECT status, next_action, timeline_json FROM tracked_events WHERE event_id=?",
+            (event_id,),
+        ).fetchone()
+        if not row:
+            raise KeyError(f"事件不存在: {event_id}")
+        new_status = status or row[0]
+        new_action = next_action if next_action is not None else row[1]
+        tl = _parse_json_list(row[2])
+        if note and note.strip():
+            tl.append({"time": datetime.fromtimestamp(now, TZ).strftime("%m-%d %H:%M"), "text": f"[跟进] {note.strip()}"})
+        with state:
+            state.execute(
+                "UPDATE tracked_events SET status=?, next_action=?, timeline_json=?, updated_at=? WHERE event_id=?",
+                (new_status, new_action, json.dumps(tl, ensure_ascii=False), now, event_id),
+            )
+    return {"ok": True, "event_id": event_id, "status": new_status, "updated_at": now}
+
+
+def rebuild_outputs_from_db(root: Path, days: int | None = None) -> dict[str, Any]:
+    """Rebuild signals.json and board.html from current project.db (including saved digests & tracked events)."""
+    status_path = root / "status.json"
+    metrics = json.loads(status_path.read_text(encoding="utf-8")) if status_path.exists() else {}
+    window_days = int(days or metrics.get("window_days") or 7)
+    cutoff = int((datetime.now(TZ) - timedelta(days=window_days)).timestamp())
+    projects = load_projects(root)
+    with contextlib.closing(sqlite3.connect(root / "project.db")) as state:
+        ensure_schema(state)
+        payload = build_board_payload(state, projects, metrics, cutoff, window_days=window_days)
+    outputs = write_outputs(root, payload)
+    return {"ok": True, "events": len(payload.get("events", [])), "projects": len(payload.get("projects", [])), **outputs}
 
 
 def load_projects(root: Path) -> list[dict[str, str]]:
@@ -616,6 +872,64 @@ def build_board_payload(
     seen_cols = {r[1] for r in state.execute("PRAGMA table_info(seen)").fetchall()}
     has_body = "body" in seen_cols
     has_mentions = "mentions_me" in seen_cols
+    group_meta_map = {p["id"]: p for p in projects}
+    saved_digests: dict[str, dict[str, Any]] = {}
+    try:
+        for gid, dsum, kp_json, rnote, nstep, dsrc, uat in state.execute(
+            "SELECT group_id, discussion_summary, key_points_json, relevance_note, my_next_step, source, updated_at FROM group_digests"
+        ).fetchall():
+            saved_digests[gid] = {
+                "discussion_summary": dsum or "",
+                "key_points": _parse_json_list(kp_json),
+                "relevance_note": rnote or "",
+                "my_next_step": nstep or "",
+                "source": dsrc or "agent",
+                "updated_at": uat or 0,
+                "updated_at_text": format_ts(uat) if uat else "",
+            }
+    except sqlite3.Error:
+        pass
+
+    tracked_events: list[dict[str, Any]] = []
+    events_by_group: dict[str, list[dict[str, Any]]] = {}
+    try:
+        for row in state.execute(
+            """
+            SELECT event_id, group_id, project, title, category, status, priority, relevance,
+                   owner, due_text, summary, next_action, timeline_json, source, created_at, updated_at
+            FROM tracked_events
+            ORDER BY
+                CASE status WHEN 'action_needed' THEN 0 WHEN 'tracking' THEN 1 WHEN 'waiting' THEN 2 WHEN 'resolved' THEN 3 ELSE 4 END,
+                CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+                updated_at DESC
+            """
+        ).fetchall():
+            gid = row[1]
+            meta = group_meta_map.get(gid, {"project": row[2] or "微信项目", "group": gid})
+            ev = {
+                "event_id": row[0],
+                "group_id": gid,
+                "group": meta.get("group", gid),
+                "project": row[2] or meta.get("project", "微信项目"),
+                "title": row[3],
+                "category": row[4] or "进展追踪",
+                "status": row[5] or "tracking",
+                "priority": row[6] or "medium",
+                "relevance": row[7] or "中相关",
+                "owner": row[8] or "",
+                "due_text": row[9] or "",
+                "summary": row[10] or "",
+                "next_action": row[11] or "",
+                "timeline": _parse_json_list(row[12]),
+                "source": row[13] or "agent",
+                "created_at": row[14] or 0,
+                "updated_at": row[15] or 0,
+                "updated_at_text": format_ts(row[15]) if row[15] else "",
+            }
+            tracked_events.append(ev)
+            events_by_group.setdefault(gid, []).append(ev)
+    except sqlite3.Error:
+        pass
 
     for project in projects:
         group = project["id"]
@@ -753,17 +1067,18 @@ def build_board_payload(
             latest_at=int(newest or 0),
             now=now,
         )
-        if int(count or 0) == 0:
-            summary_text = f"最近 {window_days} 天暂无新消息。"
-        else:
-            parts = [f"近 {window_days} 天共 {count} 条消息（{active_senders} 人参与）"]
-            if topics:
-                parts.append("热词：" + "、".join(topics[:4]))
-            if self_count or mention_count:
-                parts.append(f"我发言 {self_count} 条 / 提及我 {mention_count} 条")
-            if project_items:
-                parts.append(f"含 {len(project_items)} 条待复核事项")
-            summary_text = "；".join(parts) + "。"
+        digest = saved_digests.get(group) or _auto_digest_for_group(
+            project["group"],
+            window_days,
+            int(count or 0),
+            active_senders,
+            self_count,
+            mention_count,
+            topics,
+            recent_rows,
+            project_items,
+        )
+        summary_text = digest["discussion_summary"]
 
         project_rows.append(
             {
@@ -778,6 +1093,8 @@ def build_board_payload(
                 "relevance": relevance,
                 "topics": topics,
                 "summary": summary_text,
+                "digest": digest,
+                "events": events_by_group.get(group, []),
                 "top_speakers": top_speakers,
                 "recent_messages": recent_messages,
                 "my_interactions": my_interactions,
@@ -814,6 +1131,7 @@ def build_board_payload(
         "total_candidates": len(all_items),
         "category_counts": dict(category_counts),
         "projects": project_rows,
+        "events": tracked_events,
         "my_interactions": all_interactions[:60],
         "items": all_items,
     }

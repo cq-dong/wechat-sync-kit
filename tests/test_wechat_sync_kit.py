@@ -210,6 +210,47 @@ class WeChatSyncKitTests(unittest.TestCase):
             self.assertEqual(payload["schema_version"], "1.0")
             self.assertGreaterEqual(payload["total_candidates"], 4)
 
+    def test_group_digests_and_tracked_events_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ev_ws"
+            tracker.init_workspace(ws, [{"id": "10000000099@chatroom", "group": "研发协同群", "project": "Demo项目"}])
+            tracker.upsert_group_digest(
+                ws,
+                group_id="10000000099@chatroom",
+                discussion_summary="本周围绕接口联调和发布窗口讨论，确认周五前锁定版本。",
+                key_points=["接口联调周三完成", "周五 18:00 封版"],
+                relevance_note="与我负责的后端联调直接相关。",
+                my_next_step="周三前提交回归报告。",
+            )
+            ev = tracker.upsert_tracked_event(
+                ws,
+                event_id="ev-release-window",
+                group_id="10000000099@chatroom",
+                title="周五封版前完成接口联调",
+                category="截止节点",
+                status="action_needed",
+                priority="high",
+                relevance="直接相关",
+                owner="林产品",
+                due_text="周五 18:00",
+                summary="需在周五封版前完成支付回调接口联调并归档回归日志。",
+                next_action="先跑沙箱回调验证。",
+                timeline=[{"time": "12-01 09:00", "text": "群内确认周五 18:00 封版"}],
+            )
+            self.assertTrue(ev["ok"])
+            self.assertEqual(ev["event_id"], "ev-release-window")
+            updated = tracker.update_tracked_event_status(ws, "ev-release-window", status="resolved", note="联调已通过")
+            self.assertEqual(updated["status"], "resolved")
+
+            rebuilt = tracker.rebuild_outputs_from_db(ws)
+            self.assertTrue(rebuilt["ok"])
+            self.assertEqual(rebuilt["events"], 1)
+            payload = json.loads((ws / "signals.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(payload["events"]), 1)
+            self.assertEqual(payload["events"][0]["status"], "resolved")
+            self.assertEqual(len(payload["events"][0]["timeline"]), 2)
+            self.assertEqual(payload["projects"][0]["digest"]["my_next_step"], "周三前提交回归报告。")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,6 +122,70 @@ def mark_signal_status(
 
 
 @mcp.tool()
+def save_group_digest(
+    group_id: str,
+    discussion_summary: str,
+    key_points: list[str] | None = None,
+    relevance_note: str = "",
+    my_next_step: str = "",
+    root: str | None = None,
+) -> dict[str, Any]:
+    """Save an Agent-synthesized discussion summary and personal relevance note for a tracked WeChat group, and rebuild board outputs."""
+    ws = tracker.resolve_root(root)
+    res = tracker.upsert_group_digest(
+        ws,
+        group_id,
+        discussion_summary=discussion_summary,
+        key_points=key_points or [],
+        relevance_note=relevance_note,
+        my_next_step=my_next_step,
+        source="agent",
+    )
+    tracker.rebuild_outputs_from_db(ws)
+    return res
+
+
+@mcp.tool()
+def upsert_wechat_event(
+    event_id: str,
+    group_id: str,
+    title: str,
+    project: str = "",
+    category: str = "进展追踪",
+    status: str = "tracking",
+    priority: str = "medium",
+    relevance: str = "高相关",
+    owner: str = "",
+    due_text: str = "",
+    summary: str = "",
+    next_action: str = "",
+    timeline: list[dict[str, str]] | None = None,
+    root: str | None = None,
+) -> dict[str, Any]:
+    """Create or update a structured tracked event distilled from WeChat group discussions, and rebuild board outputs."""
+    ws = tracker.resolve_root(root)
+    res = tracker.upsert_tracked_event(
+        ws,
+        event_id=event_id,
+        group_id=group_id,
+        project=project,
+        title=title,
+        category=category,
+        status=status,
+        priority=priority,
+        relevance=relevance,
+        owner=owner,
+        due_text=due_text,
+        summary=summary,
+        next_action=next_action,
+        timeline=timeline or [],
+        source="agent",
+    )
+    tracker.rebuild_outputs_from_db(ws)
+    return res
+
+
+@mcp.tool()
 def export_session_chat(
     app_db: str,
     decrypted_dir: str,
