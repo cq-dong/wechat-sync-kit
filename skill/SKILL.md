@@ -22,10 +22,13 @@ description: 使用 wechat-sync-kit 与 im-mcp 在本机同步授权的微信群
 若宿主已注册 `wechat-sync-mcp`，直接按场景调用：
 
 - `get_sync_status`：先检查最近同步时间、WAL 回退数与产物路径。
-- `refresh_wechat_signals`：对接 `im-mcp` 运行「解密 → WAL 校验 → 重建索引 → 增量入库 → 输出 `signals.json` 与 `board.html`」。
+- `refresh_wechat_signals`：对接 `im-mcp` 运行「解密 → WAL 校验 → 重建索引 → 增量入库 → 输出 `signals.json` 与 `board.html`」（支持 `track_all` 一键追踪活跃群）。
+- `discover_wechat_groups`：扫描本机活跃微信群并查看各群近期消息量与追踪状态。
 - `list_tracked_projects` / `add_or_update_tracked_group`：查看或维护追踪群与项目的映射关系。
 - `get_project_signals`：按 `project` / `group_id` / `kind` / `sender` / `status` 查询待复核事项。
 - `mark_signal_status`：将某条信号标记为 `reviewed` 或 `dismissed`。
+- `save_group_digest`：把对某群近期讨论的人工/Agent 摘要、要点、相关性判断和下一步建议持久化到 `project.db`。
+- `upsert_wechat_event`：沉淀或更新某个跨消息的微信追踪事件（标题、时间线、负责人、截止节点与状态）。
 - `export_session_chat`：导出指定会话的离线 HTML/TXT/CSV 及可播放 WAV 语音。
 
 ### 2. CLI 工作流（无 MCP 或定时任务时）
@@ -42,6 +45,9 @@ wechat-sync refresh \
   --im-mcp-src /path/to/im-mcp/src \
   --keys-file "$WECHAT_SYNC_ROOT/keys.json" \
   --days 7
+
+# 扫描本机近期活跃群（可用于筛选追踪列表）
+wechat-sync discover-groups --days 30
 
 # 查询待复核的风险与截止候选
 wechat-sync signals --kind 风险或变更候选 --status pending
