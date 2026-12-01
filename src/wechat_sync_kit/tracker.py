@@ -142,6 +142,98 @@ def save_projects(root: Path, projects: list[dict[str, str]]) -> Path:
     return path
 
 
+def remove_tracked_group(root: Path, group_id: str) -> dict[str, Any]:
+    ensure_private_dir(root)
+    projects = load_projects(root)
+    kept = [p for p in projects if p["id"] != group_id]
+    path = save_projects(root, kept)
+    return {"removed": len(projects) - len(kept), "count": len(kept), "config_path": str(path)}
+
+
+def list_rooms_from_index(index_db: Path, *, days: int | None = None) -> list[dict[str, Any]]:
+    """List WeChat room sessions from an im-mcp app.db index (metadata only)."""
+    cutoff = int((datetime.now(TZ) - timedelta(days=days)).timestamp()) if days else 0
+    with contextlib.closing(open_readonly(index_db)) as chat:
+        cols = {r[1] for r in chat.execute("PRAGMA table_info(sessions)").fetchall()}
+        has_count = "message_count" in cols
+        has_last = "last_time" in cols
+        if has_count and has_last:
+            rows = chat.execute(
+                """
+                SELECT s.username,
+                       COALESCE(NULLIF(s.display_name, ''), s.username) AS room_name,
+                       COALESCE(s.message_count, 0) AS total_msgs,
+                       COALESCE(s.last_time, 0) AS last_time
+                FROM sessions s
+                WHERE s.type = 'room' AND (? = 0 OR COALESCE(s.last_time, 0) >= ?)
+                ORDER BY COALESCE(s.last_time, 0) DESC, s.username ASC
+                """,
+                (cutoff, cutoff),
+            ).fetchall()
+        else:
+            rows = chat.execute(
+                """
+                SELECT s.username,
+                       COALESCE(NULLIF(s.display_name, ''), s.username) AS room_name,
+                       COUNT(m.id) AS total_msgs,
+                       COALESCE(MAX(m.create_time), 0) AS last_time
+                FROM sessions s
+                LEFT JOIN messages m ON m.session_username = s.username
+                WHERE s.type = 'room'
+                GROUP BY s.username
+                HAVING ? = 0 OR COALESCE(MAX(m.create_time), 0) >= ?
+                ORDER BY last_time DESC, s.username ASC
+                """,
+                (cutoff, cutoff),
+            ).fetchall()
+    return [
+        {
+            "id": str(gid),
+            "group": str(name),
+            "message_count": int(total or 0),
+            "last_time": int(last_time or 0),
+            "last_text": format_ts(last_time),
+        }
+        for gid, name, total, last_time in rows
+    ]
+
+
+def discover_groups(
+    root: Path,
+    *,
+    days: int = 30,
+    im_mcp_src: str | Path | None = None,
+    keys_file: str | Path | None = None,
+    app_db: str | Path | None = None,
+    allow_custom_source: bool = False,
+) -> dict[str, Any]:
+    """Discover all WeChat room sessions via existing app_db or a fresh im-mcp snapshot, and cache rooms.json."""
+    ensure_private_dir(root)
+    if app_db:
+        rooms = list_rooms_from_index(Path(app_db).expanduser().resolve(), days=days if days > 0 else None)
+    else:
+        src_dir = resolve_im_mcp_src(im_mcp_src, root)
+        if not src_dir:
+            raise ValueError("未找到 im-mcp 源码目录")
+        keys_path = Path(keys_file).expanduser().resolve() if keys_file else (root / "keys.json")
+        if not keys_path.is_file():
+            raise ValueError("未找到 keys.json")
+        keys_data = json.loads(keys_path.read_text(encoding="utf-8"))
+        source_db_dir = Path(keys_data["_db_dir"]).expanduser().resolve()
+        if not allow_custom_source:
+            account_root = (
+                Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+            ).resolve()
+            if source_db_dir.name != "db_storage" or not source_db_dir.is_relative_to(account_root) or not source_db_dir.is_dir():
+                raise ValueError("微信数据目录与本机默认结构不符")
+        with tempfile.TemporaryDirectory(prefix="discover-", dir=root) as temp:
+            index_path, _, _ = snapshot_via_im_mcp(Path(temp), keys_path, source_db_dir, src_dir)
+            rooms = list_rooms_from_index(index_path, days=days if days > 0 else None)
+    payload = {"updated_at": int(time.time()), "days": days, "count": len(rooms), "rooms": rooms}
+    write_atomic(root / "rooms_cache.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return payload
+
+
 def upsert_tracked_group(root: Path, group_id: str, group_name: str, project_name: str) -> dict[str, Any]:
     ensure_private_dir(root)
     projects = load_projects(root)
@@ -439,6 +531,39 @@ def write_outputs(root: Path, payload: dict[str, Any]) -> dict[str, str]:
     return {"signals_path": str(signals_path), "board_path": str(board_path)}
 
 
+def _cache_rooms_safe(root: Path, index_db: Path) -> None:
+    try:
+        rooms = list_rooms_from_index(index_db, days=None)
+        write_atomic(
+            root / "rooms_cache.json",
+            json.dumps({"updated_at": int(time.time()), "days": 0, "count": len(rooms), "rooms": rooms}, ensure_ascii=False, indent=2) + "\n",
+        )
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def _merge_all_rooms(
+    root: Path,
+    index_db: Path,
+    existing: list[dict[str, str]],
+    days: int,
+) -> list[dict[str, str]]:
+    existing_map = {p["id"]: p for p in existing}
+    rooms = list_rooms_from_index(index_db, days=days if days > 0 else None)
+    merged: list[dict[str, str]] = list(existing)
+    for room in rooms:
+        gid = room["id"]
+        if gid in existing_map:
+            if room["group"] and room["group"] != gid:
+                existing_map[gid]["group"] = room["group"]
+        else:
+            entry = {"id": gid, "group": room["group"], "project": "全部微信群"}
+            merged.append(entry)
+            existing_map[gid] = entry
+    save_projects(root, merged)
+    return merged
+
+
 def refresh_workspace(
     root: Path,
     *,
@@ -447,13 +572,14 @@ def refresh_workspace(
     keys_file: str | Path | None = None,
     app_db: str | Path | None = None,
     allow_custom_source: bool = False,
+    track_all: bool = False,
 ) -> dict[str, Any]:
     """Run an atomic sync cycle: im-mcp decrypt/ETL (or existing app_db) -> project.db -> signals.json + board.html."""
     os.umask(0o077)
     ensure_private_dir(root)
     status_path = root / "status.json"
     projects = load_projects(root)
-    if not projects:
+    if not projects and not track_all:
         raise ValueError("追踪群列表为空，请先运行 init-config 或编辑 projects.json")
 
     with (root / "refresh.lock").open("a", encoding="utf-8") as lock:
@@ -474,6 +600,9 @@ def refresh_workspace(
                     index_path = Path(app_db).expanduser().resolve()
                     if not index_path.is_file():
                         raise ValueError("指定的索引数据库不存在")
+                    if track_all:
+                        projects = _merge_all_rooms(root, index_path, projects, days)
+                    _cache_rooms_safe(root, index_path)
                     with state:
                         ingested = ingest_from_index(state, index_path, projects, cutoff, strict_groups=False)
                     metrics: dict[str, Any] = {
@@ -505,6 +634,9 @@ def refresh_workspace(
                             raise ValueError("微信数据目录与本机默认结构不符（如需自定义请传入 allow_custom_source）")
                     with tempfile.TemporaryDirectory(prefix="run-", dir=root) as temp:
                         index_path, databases, wal = snapshot_via_im_mcp(Path(temp), keys_path, source_db_dir, src_dir)
+                        if track_all:
+                            projects = _merge_all_rooms(root, index_path, projects, days)
+                        _cache_rooms_safe(root, index_path)
                         with state:
                             ingested = ingest_from_index(state, index_path, projects, cutoff, strict_groups=False)
                     warn_parts = []

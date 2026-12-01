@@ -31,6 +31,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ref.add_argument("--keys-file", default=None, help="Path to keys.json (default: <root>/keys.json)")
     p_ref.add_argument("--app-db", default=None, help="Optional existing app.db index (skips decrypt step)")
     p_ref.add_argument("--allow-custom-source", action="store_true", help="Allow _db_dir outside macOS default xwechat_files")
+    p_ref.add_argument("--track-all", action="store_true", help="Auto-add and track all active WeChat rooms within --days (0 = all)")
+
+    p_disc = sub.add_parser("discover-groups", help="Scan and cache all available WeChat rooms into rooms_cache.json")
+    p_disc.add_argument("--days", type=int, default=30, help="Only rooms active in last N days (0 = all rooms)")
+    p_disc.add_argument("--im-mcp-src", default=None)
+    p_disc.add_argument("--keys-file", default=None)
+    p_disc.add_argument("--app-db", default=None)
+    p_disc.add_argument("--allow-custom-source", action="store_true")
 
     sub.add_parser("status", help="Show workspace sync status and artifact paths")
 
@@ -80,9 +88,22 @@ def main(argv: list[str] | None = None) -> int:
             keys_file=args.keys_file,
             app_db=args.app_db,
             allow_custom_source=args.allow_custom_source,
+            track_all=args.track_all,
         )
         _print_json(res)
         return int(res.get("exit_code", 0))
+    if args.command == "discover-groups":
+        _print_json(
+            tracker.discover_groups(
+                root,
+                days=args.days,
+                im_mcp_src=args.im_mcp_src,
+                keys_file=args.keys_file,
+                app_db=args.app_db,
+                allow_custom_source=args.allow_custom_source,
+            )
+        )
+        return 0
     if args.command == "status":
         _print_json(tracker.get_status(root))
         return 0

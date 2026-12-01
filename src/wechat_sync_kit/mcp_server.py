@@ -28,9 +28,29 @@ def refresh_wechat_signals(
     im_mcp_src: str | None = None,
     keys_file: str | None = None,
     app_db: str | None = None,
+    track_all: bool = False,
 ) -> dict[str, Any]:
     """Refresh WeChat project signals via im-mcp (decrypt -> WAL check -> ETL -> project.db -> signals.json + board.html)."""
     return tracker.refresh_workspace(
+        tracker.resolve_root(root),
+        days=days,
+        im_mcp_src=im_mcp_src,
+        keys_file=keys_file,
+        app_db=app_db,
+        track_all=track_all,
+    )
+
+
+@mcp.tool()
+def discover_wechat_groups(
+    root: str | None = None,
+    days: int = 30,
+    im_mcp_src: str | None = None,
+    keys_file: str | None = None,
+    app_db: str | None = None,
+) -> dict[str, Any]:
+    """Discover all available WeChat group chats from the local im-mcp snapshot so users can select or track all."""
+    return tracker.discover_groups(
         tracker.resolve_root(root),
         days=days,
         im_mcp_src=im_mcp_src,

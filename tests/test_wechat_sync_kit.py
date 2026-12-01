@@ -140,6 +140,30 @@ class WeChatSyncKitTests(unittest.TestCase):
             reviewed = tracker.query_signals(ws, status="reviewed")
             self.assertEqual(reviewed["total"], 1)
 
+    def test_discover_and_track_all_groups(self) -> None:
+        now = int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            app_db = Path(tmp) / "app.db"
+            build_synthetic_app_db(app_db, now)
+            conn = sqlite3.connect(app_db)
+            conn.execute("INSERT INTO sessions VALUES ('10000000002@chatroom', 'room', '新增业务群')")
+            conn.execute(
+                "INSERT INTO messages (source_file, local_id, session_username, sender_username, create_time, local_type, content) VALUES (?,?,?,?,?,?,?)",
+                ("message_0.db", 10, "10000000002@chatroom", "demo_alice", now - 90, 1, "请今天完成客户验收材料提交。"),
+            )
+            conn.commit()
+            conn.close()
+
+            disc = tracker.discover_groups(ws, app_db=app_db, days=0)
+            self.assertEqual(disc["count"], 2)
+            self.assertTrue((ws / "rooms_cache.json").exists())
+
+            metrics = tracker.refresh_workspace(ws, app_db=app_db, days=7, track_all=True)
+            self.assertEqual(metrics["exit_code"], 0)
+            self.assertEqual(metrics["groups"], 2)
+            self.assertEqual(len(tracker.load_projects(ws)), 2)
+
     def test_refresh_via_fake_im_mcp_detects_wal_fallback(self) -> None:
         now = int(time.time())
         with tempfile.TemporaryDirectory() as tmp:
