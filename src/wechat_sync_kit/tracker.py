@@ -29,6 +29,24 @@ DEADLINE = re.compile(r"截止|截至|报名结束|提交时间|最晚.{0,12}(?:
 TIME_HINT = re.compile(r"\d{1,2}[月日号点:：]|[今明后]天|周[一二三四五六日天]|\d{1,2}[/.-]\d{1,2}")
 ACTION = re.compile(r"(?:请|记得|务必|我来|我会|麻烦|需要).{0,16}(?:完成|提交|补充|确认|填写|发给|发送|报名|上传|准备|核对|更新)")
 UPDATE = re.compile(r"流程调整|入选名单|结果公布|场地变更|审核通过|审核结果|已发布|已确定|正式开始|上线完成")
+URL_RE = re.compile(r"https?://\S+")
+XML_TAG_RE = re.compile(r"<[^>]+>|<!\[CDATA\[|\]\]>|&[a-zA-Z]+;")
+EMOJI_BRACKET_RE = re.compile(r"\[[^\]]{1,12}\]")
+SYSMSG_NOISE_RE = re.compile(r"撤回了一条消息|拍了拍|加入了群聊|修改群名为|邀请.*加入了群聊|<sysmsg|<msg>|sysmsgtemplate", re.IGNORECASE)
+TOPIC_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+#.-]{2,20}|[\u4e00-\u9fff]{2,6}")
+TOPIC_STOPWORDS = {
+    "大家", "各位", "收到", "好的", "可以", "一下", "我们", "你们", "他们", "这个", "那个", "已经",
+    "现在", "今天", "明天", "昨天", "时间", "问题", "如果", "需要", "欢迎", "谢谢", "感谢", "老师",
+    "同学", "还有", "没有", "就是", "不是", "一个", "一起", "一下", "可以", "可能", "应该", "这样",
+    "怎么", "什么", "哪里", "看看", "知道", "觉得", "希望", "还是", "或者", "以及", "关于", "相关",
+    "进行", "开始", "完成", "直接", "通过", "查看", "点击", "进入", "消息", "图片", "表情", "语音",
+    "链接", "文件", "视频", "引用", "撤回", "所有人", "请问", "麻烦", "哈哈", "哈哈哈", "不错",
+    "支持", "关注", "参加", "参与", "活动", "群里", "微信", "朋友", "各位同学", "大家好",
+    "撤回了一条消", "一条消息", "捂脸", "破涕为笑", "机智", "偷笑", "好的好的", "谢谢老师",
+    "chatroom", "sysmsg", "sysmsgtemplate", "cdata", "type", "content", "template", "link",
+    "username", "nickname", "member", "memberlist", "plain", "text", "xml", "msg", "appmsg",
+    "delchatroommember", "revokemsg", "newmsgid", "replacemsg", "session", "title", "url",
+}
 
 
 def classify(text: str) -> str | None:
@@ -102,6 +120,8 @@ def ensure_schema(state: sqlite3.Connection) -> None:
             sender TEXT,
             sender_id TEXT,
             is_self INTEGER DEFAULT 0,
+            mentions_me INTEGER DEFAULT 0,
+            body TEXT,
             status TEXT DEFAULT 'pending',
             PRIMARY KEY(group_id, source, message_id)
         ) WITHOUT ROWID"""
@@ -111,6 +131,8 @@ def ensure_schema(state: sqlite3.Connection) -> None:
         "sender": "ALTER TABLE seen ADD COLUMN sender TEXT",
         "sender_id": "ALTER TABLE seen ADD COLUMN sender_id TEXT",
         "is_self": "ALTER TABLE seen ADD COLUMN is_self INTEGER DEFAULT 0",
+        "mentions_me": "ALTER TABLE seen ADD COLUMN mentions_me INTEGER DEFAULT 0",
+        "body": "ALTER TABLE seen ADD COLUMN body TEXT",
         "status": "ALTER TABLE seen ADD COLUMN status TEXT DEFAULT 'pending'",
     }
     for col, ddl in migrations.items():
@@ -329,14 +351,148 @@ def snapshot_via_im_mcp(
             avatars.USER_WECHAT_DIR = old_avatar_dir
 
 
-def _detect_self_username(chat: sqlite3.Connection) -> str | None:
+def _detect_self_username(
+    chat: sqlite3.Connection,
+    source_db_dir: Path | None = None,
+    explicit_self: str | None = None,
+) -> str | None:
+    if explicit_self and explicit_self.strip():
+        return explicit_self.strip()
     try:
         row = chat.execute("SELECT value FROM meta WHERE key IN ('self_username', 'account', 'my_username') LIMIT 1").fetchone()
         if row and row[0]:
             return str(row[0])
     except sqlite3.Error:
         pass
+    if source_db_dir is not None:
+        # macOS WeChat 4 path: .../xwechat_files/<account_id>_<4hex>/db_storage
+        acct = source_db_dir.parent.name
+        if acct:
+            if acct.startswith("wxid_") and acct.count("_") >= 2:
+                return acct.rsplit("_", 1)[0]
+            return re.sub(r"_[0-9a-fA-F]{4}$", "", acct)
     return None
+
+
+def _collect_self_aliases(chat: sqlite3.Connection, self_username: str | None) -> set[str]:
+    aliases: set[str] = set()
+    if not self_username:
+        return aliases
+    try:
+        row = chat.execute("SELECT display_name, alias FROM contacts WHERE username=? LIMIT 1", (self_username,)).fetchone()
+        if row:
+            for val in row:
+                if val and len(str(val).strip()) >= 2:
+                    aliases.add(str(val).strip())
+    except sqlite3.Error:
+        pass
+    try:
+        for (name,) in chat.execute(
+            "SELECT DISTINCT display_name FROM chatroom_members WHERE member_username=? AND display_name IS NOT NULL",
+            (self_username,),
+        ).fetchall():
+            cleaned = str(name).strip()
+            if len(cleaned) >= 2:
+                aliases.add(cleaned)
+    except sqlite3.Error:
+        pass
+    return aliases
+
+
+def _mentions_me(text: str, self_aliases: set[str], is_self: bool) -> int:
+    if not text or is_self:
+        return 0
+    if "@所有人" in text or "@All" in text or "@all" in text:
+        return 1
+    for alias in self_aliases:
+        if f"@{alias}" in text or f"＠{alias}" in text:
+            return 1
+    return 0
+
+
+def _clean_preview(text: str, limit: int = 200) -> str:
+    if not text:
+        return ""
+    if "<sysmsg" in text or "<msg>" in text or "sysmsgtemplate" in text:
+        return ""
+    cleaned = " ".join(text.split())
+    # Strip leading `<wxid>: ` if any adapter left it
+    cleaned = re.sub(r"^(?:wxid_[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]{6,32}):\s*", "", cleaned)
+    if SYSMSG_NOISE_RE.search(cleaned):
+        return ""
+    return cleaned[:limit]
+
+
+def _extract_topics(texts: list[str], top_k: int = 5) -> list[str]:
+    counts: Counter[str] = Counter()
+    for raw in texts:
+        if not raw or raw.startswith("[") or SYSMSG_NOISE_RE.search(raw):
+            continue
+        body = XML_TAG_RE.sub(" ", raw)
+        body = EMOJI_BRACKET_RE.sub(" ", body)
+        body = URL_RE.sub(" ", body)
+        seen_in_msg: set[str] = set()
+        for tok in TOPIC_TOKEN_RE.findall(body):
+            norm = tok.strip("._-+#")
+            if len(norm) < 2 or norm.isdigit():
+                continue
+            low = norm.lower()
+            if low in TOPIC_STOPWORDS or norm in TOPIC_STOPWORDS:
+                continue
+            if low in ("http", "https", "www", "com", "cn", "html", "pdf", "png", "jpg", "wxid"):
+                continue
+            if norm not in seen_in_msg:
+                counts[norm] += 1
+                seen_in_msg.add(norm)
+    return [w for w, c in counts.most_common(top_k) if c >= 2 or len(texts) <= 6]
+
+
+def _compute_relevance(
+    *,
+    self_count: int,
+    mention_count: int,
+    candidate_count: int,
+    message_count: int,
+    latest_at: int,
+    now: int,
+) -> dict[str, Any]:
+    score = 0
+    reasons: list[str] = []
+    if self_count > 0:
+        pts = min(45, 22 + self_count * 7)
+        score += pts
+        reasons.append(f"我发言 {self_count} 次")
+    if mention_count > 0:
+        pts = min(30, 15 + mention_count * 6)
+        score += pts
+        reasons.append(f"@我/全体 {mention_count} 次")
+    if candidate_count > 0:
+        pts = min(22, 8 + candidate_count * 3)
+        score += pts
+        reasons.append(f"待复核事项 {candidate_count} 条")
+    if message_count > 0 and latest_at:
+        age_hours = max(0.0, (now - latest_at) / 3600.0)
+        if age_hours <= 24:
+            score += 10
+            reasons.append("24h 内活跃")
+        elif age_hours <= 72:
+            score += 5
+            reasons.append("近 3 天活跃")
+    if message_count >= 50:
+        score += 5
+    score = min(100, score)
+    if score >= 55 or self_count >= 2 or mention_count >= 2:
+        level = "高相关"
+        tier = "high"
+    elif score >= 25 or self_count >= 1 or mention_count >= 1 or candidate_count >= 1:
+        level = "中相关"
+        tier = "medium"
+    else:
+        level = "低相关"
+        tier = "low"
+    if not reasons:
+        reasons.append("近期无直接互动" if message_count > 0 else "窗口期无新消息")
+    return {"score": score, "level": level, "tier": tier, "reasons": reasons}
 
 
 def ingest_from_index(
@@ -345,11 +501,14 @@ def ingest_from_index(
     projects: list[dict[str, str]],
     cutoff: int,
     strict_groups: bool = False,
+    source_db_dir: Path | None = None,
+    explicit_self: str | None = None,
 ) -> dict[str, Any]:
     with contextlib.closing(open_readonly(index_db)) as chat:
         if chat.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise ValueError("索引完整性检查失败")
-        self_username = _detect_self_username(chat)
+        self_username = _detect_self_username(chat, source_db_dir=source_db_dir, explicit_self=explicit_self)
+        self_aliases = _collect_self_aliases(chat, self_username)
         new_count = 0
         seen_count = 0
         tags: Counter[str] = Counter()
@@ -389,19 +548,23 @@ def ingest_from_index(
             for source_file, message_id, sent_at, kind, body, sender_id, sender_name in rows:
                 seen_count += 1
                 plain = " ".join(body.split()) if kind == 1 and isinstance(body, str) else ""
+                preview = _clean_preview(body if (kind == 1 and isinstance(body, str)) else "", limit=240)
                 tag = classify(plain)
                 if tag:
                     tags[tag] += 1
                 is_new = (source_file, message_id) not in existing_ids
                 is_self = 1 if (self_username and sender_id == self_username) else 0
+                mentions_me = _mentions_me(plain, self_aliases, bool(is_self))
                 state.execute(
                     """
-                    INSERT INTO seen (group_id, source, message_id, sent_at, kind, excerpt, sender, sender_id, is_self, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                    INSERT INTO seen (group_id, source, message_id, sent_at, kind, excerpt, sender, sender_id, is_self, mentions_me, body, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
                     ON CONFLICT(group_id, source, message_id) DO UPDATE SET
                         sender = COALESCE(NULLIF(excluded.sender, ''), seen.sender),
                         sender_id = COALESCE(NULLIF(excluded.sender_id, ''), seen.sender_id),
                         is_self = excluded.is_self,
+                        mentions_me = excluded.mentions_me,
+                        body = excluded.body,
                         kind = excluded.kind,
                         excerpt = excluded.excerpt
                     """,
@@ -415,6 +578,8 @@ def ingest_from_index(
                         sender_name or "未标注发言人",
                         sender_id or "",
                         is_self,
+                        mentions_me,
+                        preview,
                     ),
                 )
                 if is_new:
@@ -427,6 +592,7 @@ def ingest_from_index(
             "messages_seen": seen_count,
             "messages_new": new_count,
             "candidates": dict(tags),
+            "self_username": self_username or "",
         }
 
 
@@ -440,9 +606,16 @@ def build_board_payload(
 ) -> dict[str, Any]:
     project_rows: list[dict[str, Any]] = []
     all_items: list[dict[str, Any]] = []
+    all_interactions: list[dict[str, Any]] = []
     category_counts: Counter[str] = Counter()
     total_messages = 0
+    total_self_messages = 0
+    total_mentions_me = 0
     latest_sent_at = 0
+    now = int(time.time())
+    seen_cols = {r[1] for r in state.execute("PRAGMA table_info(seen)").fetchall()}
+    has_body = "body" in seen_cols
+    has_mentions = "mentions_me" in seen_cols
 
     for project in projects:
         group = project["id"]
@@ -453,6 +626,92 @@ def build_board_payload(
         total_messages += count or 0
         if newest and newest > latest_sent_at:
             latest_sent_at = newest
+
+        self_count, mention_count, active_senders = state.execute(
+            f"""
+            SELECT COALESCE(SUM(CASE WHEN is_self=1 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN {('mentions_me=1' if has_mentions else '0')} THEN 1 ELSE 0 END), 0),
+                   COUNT(DISTINCT NULLIF(sender_id, ''))
+            FROM seen
+            WHERE group_id=? AND sent_at>=?
+            """,
+            (group, cutoff),
+        ).fetchone()
+        self_count = int(self_count or 0)
+        mention_count = int(mention_count or 0)
+        active_senders = int(active_senders or 0)
+        total_self_messages += self_count
+        total_mentions_me += mention_count
+
+        top_speakers = [
+            {"sender": s or "未标注发言人", "count": int(c), "is_self": bool(is_s)}
+            for s, c, is_s in state.execute(
+                """
+                SELECT COALESCE(NULLIF(sender, ''), '未标注发言人'), COUNT(*) AS cnt, MAX(is_self)
+                FROM seen
+                WHERE group_id=? AND sent_at>=? AND COALESCE(sender_id, '') != ?
+                GROUP BY COALESCE(NULLIF(sender, ''), '未标注发言人')
+                ORDER BY cnt DESC
+                LIMIT 4
+                """,
+                (group, cutoff, group),
+            ).fetchall()
+        ]
+
+        body_expr = "COALESCE(NULLIF(body, ''), excerpt, '')" if has_body else "COALESCE(excerpt, '')"
+        mention_expr = "mentions_me" if has_mentions else "0"
+        recent_rows = state.execute(
+            f"""
+            SELECT sent_at, sender, is_self, {mention_expr}, {body_expr}, kind
+            FROM seen
+            WHERE group_id=? AND sent_at>=? AND length(trim({body_expr})) > 0
+            ORDER BY sent_at DESC, message_id DESC
+            LIMIT 40
+            """,
+            (group, cutoff),
+        ).fetchall()
+        topics = _extract_topics([r[4] for r in recent_rows if r[4]], top_k=5)
+        recent_messages = [
+            {
+                "sent_at": r[0],
+                "sent_at_text": format_ts(r[0]),
+                "sender": r[1] or "未标注发言人",
+                "is_self": bool(r[2]),
+                "mentions_me": bool(r[3]),
+                "text": (r[4] or "")[:160],
+                "kind": r[5],
+            }
+            for r in recent_rows[:5]
+        ]
+        my_rows = state.execute(
+            f"""
+            SELECT sent_at, sender, is_self, {mention_expr}, {body_expr}, kind, source, message_id
+            FROM seen
+            WHERE group_id=? AND sent_at>=? AND (is_self=1 OR {mention_expr}=1)
+            ORDER BY sent_at DESC, message_id DESC
+            LIMIT 12
+            """,
+            (group, cutoff),
+        ).fetchall()
+        my_interactions = []
+        for r in my_rows:
+            entry = {
+                "project": project["project"],
+                "group": project["group"],
+                "group_id": group,
+                "sent_at": r[0],
+                "sent_at_text": format_ts(r[0]),
+                "sender": r[1] or "未标注发言人",
+                "is_self": bool(r[2]),
+                "mentions_me": bool(r[3]),
+                "role": "我发送" if r[2] else "@我/全体",
+                "text": (r[4] or "")[:200] or "[非文本或无预览]",
+                "kind": r[5],
+                "source": r[6],
+                "message_id": r[7],
+            }
+            my_interactions.append(entry)
+            all_interactions.append(entry)
 
         rows = state.execute(
             """
@@ -486,6 +745,26 @@ def build_board_payload(
             project_items.append(item)
             all_items.append(item)
 
+        relevance = _compute_relevance(
+            self_count=self_count,
+            mention_count=mention_count,
+            candidate_count=len(project_items),
+            message_count=int(count or 0),
+            latest_at=int(newest or 0),
+            now=now,
+        )
+        if int(count or 0) == 0:
+            summary_text = f"最近 {window_days} 天暂无新消息。"
+        else:
+            parts = [f"近 {window_days} 天共 {count} 条消息（{active_senders} 人参与）"]
+            if topics:
+                parts.append("热词：" + "、".join(topics[:4]))
+            if self_count or mention_count:
+                parts.append(f"我发言 {self_count} 条 / 提及我 {mention_count} 条")
+            if project_items:
+                parts.append(f"含 {len(project_items)} 条待复核事项")
+            summary_text = "；".join(parts) + "。"
+
         project_rows.append(
             {
                 "project": project["project"],
@@ -493,6 +772,15 @@ def build_board_payload(
                 "group_id": group,
                 "message_count": count or 0,
                 "candidate_count": len(project_items),
+                "active_senders": active_senders,
+                "self_message_count": self_count,
+                "mentions_me_count": mention_count,
+                "relevance": relevance,
+                "topics": topics,
+                "summary": summary_text,
+                "top_speakers": top_speakers,
+                "recent_messages": recent_messages,
+                "my_interactions": my_interactions,
                 "latest_at": newest or 0,
                 "latest_text": format_ts(newest),
                 "items": project_items,
@@ -500,6 +788,9 @@ def build_board_payload(
         )
 
     all_items.sort(key=lambda item: (item["sent_at"], item["message_id"]), reverse=True)
+    all_interactions.sort(key=lambda item: (item["sent_at"], item["message_id"]), reverse=True)
+    high_relevance_groups = sum(1 for r in project_rows if r["relevance"]["tier"] == "high")
+    my_active_groups = sum(1 for r in project_rows if r["self_message_count"] > 0 or r["mentions_me_count"] > 0)
     return {
         "schema_version": "1.0",
         "title": title,
@@ -515,10 +806,15 @@ def build_board_payload(
         "seconds": metrics.get("seconds", 0),
         "messages_new": metrics.get("messages_new", 0),
         "total_messages": total_messages,
+        "self_message_count": total_self_messages,
+        "mentions_me_count": total_mentions_me,
+        "high_relevance_groups": high_relevance_groups,
+        "my_active_groups": my_active_groups,
         "latest_message_text": format_ts(latest_sent_at),
         "total_candidates": len(all_items),
         "category_counts": dict(category_counts),
         "projects": project_rows,
+        "my_interactions": all_interactions[:60],
         "items": all_items,
     }
 
@@ -638,7 +934,14 @@ def refresh_workspace(
                             projects = _merge_all_rooms(root, index_path, projects, days)
                         _cache_rooms_safe(root, index_path)
                         with state:
-                            ingested = ingest_from_index(state, index_path, projects, cutoff, strict_groups=False)
+                            ingested = ingest_from_index(
+                                state,
+                                index_path,
+                                projects,
+                                cutoff,
+                                strict_groups=False,
+                                source_db_dir=source_db_dir,
+                            )
                     warn_parts = []
                     if wal:
                         warn_parts.append("部分数据库按主库快照读取，近期消息可能延迟。回退库：" + "、".join(wal))

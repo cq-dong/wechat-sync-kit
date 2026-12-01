@@ -127,6 +127,14 @@ class WeChatSyncKitTests(unittest.TestCase):
             self.assertEqual(metrics["messages_new"], 3)
             self.assertTrue((ws / "signals.json").exists())
             self.assertTrue((ws / "board.html").exists())
+            signals = json.loads((ws / "signals.json").read_text(encoding="utf-8"))
+            self.assertEqual(signals["self_message_count"], 1)
+            self.assertEqual(len(signals["my_interactions"]), 1)
+            grp = signals["projects"][0]
+            self.assertIn("relevance", grp)
+            self.assertGreater(grp["relevance"]["score"], 0)
+            self.assertTrue(grp["recent_messages"])
+            self.assertTrue(grp["summary"])
 
             sig = tracker.query_signals(ws, days=7)
             self.assertEqual(sig["total"], 2)
