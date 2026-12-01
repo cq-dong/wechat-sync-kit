@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "wechat-sync": {
+      "command": "/path/to/wechat-sync-venv/bin/wechat-sync-mcp",
+      "args": [],
+      "env": {
+        "WECHAT_SYNC_ROOT": "/Users/<you>/Library/Application Support/WeChat Project Pilot",
+        "WECHAT_IM_MCP_SRC": "/path/to/im-mcp/src"
+      }
+    }
+  }
+}

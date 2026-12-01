@@ -1,0 +1,22 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/
+# Never commit personal WeChat exports, keys, or snapshots
+*.db
+*.db-wal
+*.db-shm
+*keys*.json
+projects.json
+status.json
+signals.json
+board.html
+看板.html
+看板.txt
+decrypted/
+exports/
+output/
